@@ -69,6 +69,7 @@ def is_quarterly_opex(date_obj):
 #   * Heatmap marks only the nearest strike as spot, can include weeklies,
 #     and handles holiday-shifted monthly expirations
 #   * Option chain is cached for 90s so the tabs respond quickly
+#   * Data source: CBOE first, automatic fallback to Yahoo (GEX_PROVIDER=auto|cboe|yahoo)
 #   * Diagnostics block shows what was used / dropped, plus a model-vs-CBOE
 #     gamma sanity check
 # Units: gamma exposure in $ millions per 1% move in the underlying.
@@ -93,6 +94,16 @@ _OCC_RE = re.compile(
 )
 _chain_cache = {}
 _wma_cache = {}
+
+# Options data source: 'auto' (CBOE first, Yahoo when CBOE fails or is blocked), 'cboe', or 'yahoo'
+GEX_PROVIDER = os.environ.get("GEX_PROVIDER", "auto").strip().lower()
+CBOE_BLOCK_SECONDS = 1800               # after a 403 on a major symbol, stop calling CBOE for 30 min
+CBOE_PROBE_SYMBOLS = {"SPY", "QQQ", "IWM", "SPX"}
+YAHOO_CHAIN_TTL = 300
+YAHOO_MAX_EXPS = 24                     # expirations fetched from Yahoo (one request each)
+YAHOO_NEAR_DAYS = 45                    # all expirations inside this window, then monthlies/quarterlies
+_cboe_state = {"blocked_until": 0.0}
+_yahoo_cache = {}
 
 
 # ---------------------------------------------------------------------
@@ -155,11 +166,14 @@ def fetch_cboe_chain(symbol):
         urls.reverse()
 
     last_err = None
+    all_403 = True
     for url in urls:
         try:
             res = requests.get(url, headers=headers, timeout=15)
             if res.status_code != 200:
                 last_err = f"HTTP {res.status_code}"
+                if res.status_code != 403:
+                    all_403 = False
                 continue
             payload = res.json()
             data = payload.get("data") or {}
@@ -169,19 +183,110 @@ def fetch_cboe_chain(symbol):
                     "current_price": data.get("current_price"),
                     "timestamp": payload.get("timestamp") or data.get("last_trade_time"),
                     "price_change": _opt_num(data.get("price_change")),
+                    "provider": "CBOE",
+                    "coverage": None,
                 }
                 _chain_cache[symbol] = (time.time(), result)
+                _cboe_state["blocked_until"] = 0.0
                 return result
             last_err = "empty options list"
+            all_403 = False
         except Exception as e:
             last_err = str(e)
+            all_403 = False
+    # 403 on a major symbol (which certainly has an options file) means we are being blocked
+    if all_403 and symbol in CBOE_PROBE_SYMBOLS:
+        _cboe_state["blocked_until"] = time.time() + CBOE_BLOCK_SECONDS
     raise ValueError(f"no options data ({last_err})")
+
+
+def fetch_yahoo_chain(symbol):
+    """Options chain from Yahoo (via yfinance) shaped like the CBOE feed. One request per expiration."""
+    cached = _yahoo_cache.get(symbol)
+    if cached and time.time() - cached[0] < YAHOO_CHAIN_TTL:
+        return cached[1]
+
+    t = yf.Ticker(YF_SYMBOL_MAP.get(symbol, symbol))
+    all_exps = list(t.options or [])
+    if not all_exps:
+        raise ValueError("no expirations listed")
+
+    now_et = _now_et()
+    today = pd.Timestamp(now_et.date())
+    days = {e: (pd.Timestamp(e) - today).days for e in all_exps}
+    live = [e for e in all_exps if days[e] >= 0]
+    exp_set = set(live)
+    near = [e for e in live if days[e] <= YAHOO_NEAR_DAYS]
+    far = [e for e in live if days[e] > YAHOO_NEAR_DAYS and _is_opex_exp(e, exp_set)]
+    chosen = (near + far)[:YAHOO_MAX_EXPS]
+
+    def _one(e):
+        try:
+            oc = t.option_chain(e)
+            return e, oc.calls, oc.puts
+        except Exception:
+            return e, None, None
+
+    options, loaded = [], 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for e, calls, puts in pool.map(_one, chosen):
+            if calls is None:
+                continue
+            loaded += 1
+            for df in (calls, puts):
+                for rec in df.to_dict("records"):
+                    options.append({
+                        "option": rec.get("contractSymbol"),
+                        "open_interest": rec.get("openInterest"),
+                        "iv": rec.get("impliedVolatility"),
+                        "gamma": 0,
+                    })
+    if not options:
+        raise ValueError("option chains could not be loaded")
+
+    last = prev = None
+    try:
+        fi = t.fast_info
+        last = _opt_num(getattr(fi, "last_price", None))
+        prev = _opt_num(getattr(fi, "previous_close", None))
+    except Exception:
+        pass
+    result = {
+        "options": options,
+        "current_price": last,
+        "timestamp": now_et.strftime("%Y-%m-%d %H:%M:%S"),
+        "price_change": (last - prev) if last is not None and prev is not None else None,
+        "provider": "Yahoo",
+        "coverage": f"{loaded} of {len(all_exps)} listed expirations loaded (all within {YAHOO_NEAR_DAYS} days, then monthlies/quarterlies)",
+    }
+    _yahoo_cache[symbol] = (time.time(), result)
+    return result
+
+
+def fetch_chain(symbol):
+    """Chain from the configured provider(s). 'auto' tries CBOE, then Yahoo."""
+    errors = []
+    use_cboe = GEX_PROVIDER in ("auto", "cboe")
+    if GEX_PROVIDER == "auto" and time.time() < _cboe_state["blocked_until"]:
+        use_cboe = False
+        errors.append("CBOE skipped (recently blocked)")
+    if use_cboe:
+        try:
+            return fetch_cboe_chain(symbol)
+        except Exception as e:
+            errors.append(f"CBOE: {e}")
+    if GEX_PROVIDER in ("auto", "yahoo"):
+        try:
+            return fetch_yahoo_chain(symbol)
+        except Exception as e:
+            errors.append(f"Yahoo: {e}")
+    raise ValueError("; ".join(errors) or f"unknown GEX_PROVIDER '{GEX_PROVIDER}'")
 
 
 def _resolve_spot(symbol, chain):
     px = _num(chain.get("current_price"))
     if px > 0:
-        return px, "CBOE"
+        return px, chain.get("provider") or "CBOE"
     yf_symbol = YF_SYMBOL_MAP.get(symbol, symbol)
     try:
         px = _num(getattr(yf.Ticker(yf_symbol).fast_info, "last_price", 0))
@@ -358,6 +463,246 @@ def _is_opex_exp(exp_str, exp_set):
 
 
 # ---------------------------------------------------------------------
+# Snapshots for "net change" (heatmap)
+# ---------------------------------------------------------------------
+# The CBOE feed has no history, so net change is built from our own snapshots:
+# a background sampler stores the per-cell GEX of every tracked ticker every
+# ~5 minutes during market hours. History lives in memory (optionally mirrored to
+# disk via GEX_SNAPSHOT_DIR), so it is lost on restart unless a disk is attached.
+SNAP_INTERVAL = 300                  # seconds between snapshots per ticker
+SNAP_RANGE = 0.50                    # store strikes within +/-50% of spot
+TRACK_TTL = 7 * 86400                # auto-tracked tickers expire after 7 days unused
+TRACK_MAX = 12                       # cap on auto-tracked tickers (pinned ones don't count)
+SNAP_DIR = os.environ.get("GEX_SNAPSHOT_DIR")
+_PINNED = [_clean_symbol(t) for t in os.environ.get("GEX_TRACK", "").split(",") if t.strip()]
+CHANGE_BASES = {"open", "prev_close", "15m", "30m", "60m"}
+_ROLLING_MIN = {"15m": 15, "30m": 30, "60m": 60}
+
+_snaps = {}                          # symbol -> list of snapshots, oldest first
+_tracked = {}                        # symbol -> epoch of last request
+_snap_lock = threading.RLock()
+
+
+def _in_snapshot_window(now_et):
+    """Weekdays 9:40-16:40 ET (feed is ~15 min delayed, so this covers the open and the close print)."""
+    if now_et.weekday() >= 5:
+        return False
+    return (9, 40) <= (now_et.hour, now_et.minute) <= (16, 40)
+
+
+def _chain_is_stale(data_ts, now_et):
+    """True if the feed's own timestamp is not from today (holiday / feed not updated)."""
+    try:
+        t = pd.Timestamp(data_ts)
+        if pd.isna(t):
+            return False
+        if t.tzinfo is not None:
+            t = t.tz_convert("America/New_York")
+        return t.date() != now_et.date()
+    except Exception:
+        return False
+
+
+def _track(symbol):
+    with _snap_lock:
+        _tracked[symbol] = time.time()
+        auto = [s for s in _tracked if s not in _PINNED]
+        if len(auto) > TRACK_MAX:
+            for s in sorted(auto, key=lambda x: _tracked[x])[: len(auto) - TRACK_MAX]:
+                _tracked.pop(s, None)
+
+
+def _tracked_symbols():
+    cutoff = time.time() - TRACK_TTL
+    with _snap_lock:
+        auto = [s for s, t in _tracked.items() if t >= cutoff and s not in _PINNED]
+    return list(dict.fromkeys(_PINNED + auto))
+
+
+def _snapshot_from(res, spot, now_et, data_ts, flip="auto", provider=None):
+    u = res["u"]
+    vals = (
+        u[(u["K"] >= spot * (1 - SNAP_RANGE)) & (u["K"] <= spot * (1 + SNAP_RANGE))]
+        .groupby(["K", "exp"])["gex"].sum()
+    )
+    if isinstance(flip, str):
+        grid, v = gamma_profile(u, spot, GEX_RISK_FREE, 0.0)
+        fl = find_flips(grid, v, spot)
+        flip = fl[0] if fl else None
+    return {"ts": now_et, "spot": float(spot), "vals": vals, "total": float(res["total"]),
+            "flip": flip, "data_ts": data_ts, "provider": provider}
+
+
+def _prune(lst, now_et):
+    """Keep all of today's snapshots plus the last 3 of the most recent earlier session."""
+    today = now_et.date()
+    older = sorted({s["ts"].date() for s in lst if s["ts"].date() < today})
+    prev = [s for s in lst if older and s["ts"].date() == older[-1]][-3:]
+    lst[:] = prev + [s for s in lst if s["ts"].date() >= today]
+
+
+def _persist(symbol):
+    if not SNAP_DIR:
+        return
+    try:
+        os.makedirs(SNAP_DIR, exist_ok=True)
+        pd.to_pickle(_snaps.get(symbol, []), os.path.join(SNAP_DIR, f"gexsnap_{symbol}.pkl"))
+    except Exception:
+        pass
+
+
+def _load_snapshots():
+    if not SNAP_DIR or not os.path.isdir(SNAP_DIR):
+        return
+    for fn in os.listdir(SNAP_DIR):
+        if fn.startswith("gexsnap_") and fn.endswith(".pkl"):
+            sym = fn[len("gexsnap_"):-4]
+            try:
+                data = pd.read_pickle(os.path.join(SNAP_DIR, fn))
+                if isinstance(data, list):
+                    with _snap_lock:
+                        _snaps[sym] = data
+                        _tracked.setdefault(sym, time.time())
+            except Exception:
+                pass
+
+
+def _store_snapshot(symbol, snap):
+    with _snap_lock:
+        lst = _snaps.setdefault(symbol, [])
+        if lst:
+            last = lst[-1]
+            if snap["data_ts"] and last.get("data_ts") == snap["data_ts"]:
+                return False                                   # feed has not updated
+            if (snap["ts"] - last["ts"]).total_seconds() < SNAP_INTERVAL - 20:
+                return False                                   # too soon
+        lst.append(snap)
+        _prune(lst, snap["ts"])
+        _persist(symbol)
+    return True
+
+
+def record_snapshot(symbol, now_et=None):
+    """Fetch the chain (cached) and store a snapshot. Returns True if one was stored."""
+    now_et = now_et or _now_et()
+    if not _in_snapshot_window(now_et):
+        return False
+    chain = fetch_chain(symbol)
+    data_ts = chain.get("timestamp")
+    if _chain_is_stale(data_ts, now_et):
+        return False
+    spot, _ = _resolve_spot(symbol, chain)
+    d, _exps, _diag = parse_chain(chain["options"], symbol, now_et)
+    if d is None:
+        return False
+    res = compute_gex(d, spot, GEX_RISK_FREE, 0.0)
+    if res is None:
+        return False
+    return _store_snapshot(symbol, _snapshot_from(res, spot, now_et, data_ts, provider=chain.get("provider")))
+
+
+def _sampler_symbols():
+    """Background sampling is opt-in: only GEX_TRACK tickers (set GEX_SAMPLER_AUTO=1 to include auto-tracked ones)."""
+    return _tracked_symbols() if os.environ.get("GEX_SAMPLER_AUTO") == "1" else list(_PINNED)
+
+
+def _sampler_tick(now_et=None):
+    now_et = now_et or _now_et()
+    if not _in_snapshot_window(now_et):
+        return 0
+    stored = 0
+    for sym in _sampler_symbols():
+        with _snap_lock:
+            lst = _snaps.get(sym) or []
+            last = lst[-1]["ts"] if lst else None
+        if last is not None and (now_et - last).total_seconds() < SNAP_INTERVAL - 20:
+            continue
+        try:
+            if record_snapshot(sym, now_et):
+                stored += 1
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return stored
+
+
+def _pick_baseline(symbol, basis, now_et):
+    """Returns (snapshot | None, approximate, reason)."""
+    with _snap_lock:
+        snaps = list(_snaps.get(symbol, []))
+    if not snaps:
+        return None, False, "No history stored for this ticker yet. Snapshots start once a ticker is tracked and are taken every 5 minutes during market hours."
+    today = now_et.date()
+    hm = lambda s: (s["ts"].hour, s["ts"].minute)
+
+    if basis == "open":
+        c = [s for s in snaps if s["ts"].date() == today and hm(s) >= (9, 45)]
+        if not c:
+            return None, False, "No snapshot since today's open yet."
+        return c[0], hm(c[0]) > (10, 15), None
+
+    if basis == "prev_close":
+        prev = sorted({s["ts"].date() for s in snaps if s["ts"].date() < today})
+        if not prev:
+            return None, False, "No snapshot from a previous session is stored (history is lost on restart unless a disk is attached)."
+        day = [s for s in snaps if s["ts"].date() == prev[-1]]
+        late = [s for s in day if hm(s) >= (16, 15)]
+        return (late[0], False, None) if late else (day[-1], True, None)
+
+    mins = _ROLLING_MIN[basis]
+    target = now_et - pd.Timedelta(minutes=mins)
+    c = [s for s in snaps if s["ts"].date() == today and s["ts"] <= target]
+    if not c:
+        return None, False, f"Less than {mins} minutes of history stored for today."
+    return c[-1], (target - c[-1]["ts"]).total_seconds() > max(600, mins * 30), None
+
+
+def _build_change(symbol, basis, now_et, piv, strikes_desc, chosen, spot, total_musd, flip, scale, nd, defaults_ok, provider=None):
+    meta = {"basis": basis, "available": False, "reason": None, "baseline_time": None,
+            "baseline_label": None, "approximate": False}
+    if not defaults_ok:
+        meta["reason"] = "Net change is only available with the default r and q."
+        return meta, None
+    snap, approx, reason = _pick_baseline(symbol, basis, now_et)
+    if snap is None:
+        meta["reason"] = reason
+        return meta, None
+    if snap.get("provider") != provider:
+        meta["reason"] = "The baseline snapshot came from a different data source (CBOE vs Yahoo), so the comparison would be misleading."
+        return meta, None
+
+    base = snap["vals"].unstack("exp").reindex(index=piv.index, columns=piv.columns).fillna(0.0)
+    delta = piv - base
+    delta = delta.where(delta.abs() >= 0.5e-6, 0.0)          # ignore moves under $0.50
+    row_tot = delta.sum(axis=1)
+
+    rows = []
+    for K in strikes_desc:
+        row = {"strike": float(K)}
+        for e in chosen:
+            row[e] = round(float(delta.loc[K, e]) * scale, nd)
+        row["total"] = round(float(row_tot.loc[K]) * scale, nd)
+        rows.append(row)
+
+    ts = snap["ts"]
+    label = ts.strftime("%H:%M ET") if ts.date() == now_et.date() else ts.strftime("%a %H:%M ET")
+    meta.update({
+        "available": True,
+        "baseline_time": ts.strftime("%Y-%m-%d %H:%M"),
+        "baseline_label": label,
+        "approximate": bool(approx),
+        "baseline_spot": round(snap["spot"], 2),
+        "spot_change": round(spot - snap["spot"], 2),
+        "spot_change_pct": round((spot - snap["spot"]) / snap["spot"] * 100.0, 2) if snap["spot"] else None,
+        "total_net_gex_change": None if total_musd is None else round((total_musd - snap["total"]) * scale, nd),
+        "gamma_flip_change": (round(flip - snap["flip"], 2) + 0.0) if flip is not None and snap["flip"] is not None else None,
+        "column_totals": {e: round(float(delta[e].sum()) * scale, nd) for e in chosen},
+        "matrix": rows,
+    })
+    return meta, rows
+
+
+# ---------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------
 @app.get("/api/gex")
@@ -375,7 +720,7 @@ def get_gex(
     """
     symbol = _clean_symbol(ticker)
     try:
-        chain = fetch_cboe_chain(symbol)
+        chain = fetch_chain(symbol)
     except Exception as e:
         return {"error": f"Failed to fetch options data for {symbol}: {e}"}
     try:
@@ -445,6 +790,8 @@ def get_gex(
         "expirations": exps,
         "spot_price": round(spot, 2),
         "spot_source": spot_source,
+        "data_source": chain.get("provider"),
+        "coverage": chain.get("coverage"),
         "wma_200": round(wma_200, 2) if wma_200 is not None else None,
         "total_net_gex": round(total, 2),
         "regime": "positive" if total > 0 else "negative",
@@ -492,6 +839,7 @@ def get_gex_heatmap(
     range_pct: float = 0.20,
     units: str = "musd",
     near_days: float = 45.0,
+    change_vs: str = "none",
     r: float = GEX_RISK_FREE,
     q: float = 0.0,
 ):
@@ -503,15 +851,18 @@ def get_gex_heatmap(
     range_pct  strike range around spot, as a fraction (0.20 = +/-20%)
     units      'musd' = $ millions per 1% move (default, unchanged) or 'usd' = whole dollars per 1% move
     near_days  window for the weekly-heavy part of mode=mixed
+    change_vs  'none' (default), 'open', 'prev_close', '15m', '30m' or '60m': adds a `change` block with
+               per-cell net change versus that baseline (from stored snapshots; see /api/health)
     """
     symbol = _clean_symbol(ticker)
+    _track(symbol)
     n = min(max(int(n), 1), 24)
     range_pct = min(max(float(range_pct), 0.02), 0.5)
     use_usd = (units or "").lower() == "usd"
     scale, nd = (1e6, 2) if use_usd else (1.0, 1)
 
     try:
-        chain = fetch_cboe_chain(symbol)
+        chain = fetch_chain(symbol)
     except Exception as e:
         return {"error": f"Failed to fetch options data for {symbol}: {e}"}
     try:
@@ -519,7 +870,8 @@ def get_gex_heatmap(
     except Exception as e:
         return {"error": f"Spot price unavailable for {symbol}: {e}"}
 
-    d, exps, diag = parse_chain(chain["options"], symbol, _now_et())
+    now_et = _now_et()
+    d, exps, diag = parse_chain(chain["options"], symbol, now_et)
     if d is None:
         return {"error": f"No unexpired option contracts found for {symbol}."}
 
@@ -570,6 +922,19 @@ def get_gex_heatmap(
         gamma_flip = round(flips[0], 2) if flips else None
         gamma_slope = float(np.interp(spot, grid, np.gradient(vals, grid))) * scale   # change in GEX per $1 of spot
 
+    # net change vs a stored baseline, then store the current reading as a future baseline
+    defaults_ok = abs(r - GEX_RISK_FREE) < 1e-12 and q == 0.0
+    change_block = None
+    if (change_vs or "none").lower() in CHANGE_BASES:
+        change_block, _rows = _build_change(
+            symbol, change_vs.lower(), now_et, piv, strikes_desc, chosen, spot,
+            None if full is None else full["total"], gamma_flip, scale, nd, defaults_ok, chain.get("provider"),
+        )
+    if full is not None and defaults_ok and _in_snapshot_window(now_et) and not _chain_is_stale(chain.get("timestamp"), now_et):
+        _store_snapshot(symbol, _snapshot_from(full, spot, now_et, chain.get("timestamp"), flip=gamma_flip, provider=chain.get("provider")))
+    with _snap_lock:
+        snaps_today = sum(1 for x in _snaps.get(symbol, []) if x["ts"].date() == now_et.date())
+
     pos_k = row_totals.idxmax() if row_totals.max() > 0 else None
     neg_k = row_totals.idxmin() if row_totals.min() < 0 else None
     cell_k, cell_e = piv.abs().stack().idxmax()
@@ -580,6 +945,8 @@ def get_gex_heatmap(
         "ticker": symbol,
         "spot_price": round(spot, 2),
         "spot_source": spot_source,
+        "data_source": chain.get("provider"),
+        "coverage": chain.get("coverage"),
         "price_change": round(price_change, 2) if price_change is not None else None,
         "price_change_pct": round(price_change / prev * 100.0, 2) if prev else None,
         "mode": mode,
@@ -597,12 +964,57 @@ def get_gex_heatmap(
             "largest_cell": {"strike": float(cell_k), "expiration": cell_e, "value": round(float(piv.loc[cell_k, cell_e]) * scale, nd)},
         },
         "matrix": grid_data,
+        "change": change_block,
+        "snapshots_today": snaps_today,
         "data_timestamp": chain.get("timestamp"),
         "diagnostics": {
             **diag,
             "contracts_used": int(len(res["u"])),
             "oi_used_pct": round(res["oi_used"] / res["oi_total"] * 100.0, 1) if res["oi_total"] else None,
         },
+    }
+
+
+@app.on_event("startup")
+def _start_gex_sampler():
+    _load_snapshots()
+
+    def _loop():
+        while True:
+            try:
+                _sampler_tick()
+            except Exception:
+                pass
+            time.sleep(30)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+@app.get("/api/health")
+def health():
+    """Keep-alive target and history inspector (which tickers have snapshots, and from when)."""
+    now_et = _now_et()
+    with _snap_lock:
+        hist = {
+            sym: {
+                "snapshots": len(lst),
+                "today": sum(1 for x in lst if x["ts"].date() == now_et.date()),
+                "first": lst[0]["ts"].strftime("%Y-%m-%d %H:%M") if lst else None,
+                "last": lst[-1]["ts"].strftime("%Y-%m-%d %H:%M") if lst else None,
+            }
+            for sym, lst in _snaps.items()
+        }
+    return {
+        "ok": True,
+        "time_et": now_et.strftime("%Y-%m-%d %H:%M:%S"),
+        "snapshot_window_open": _in_snapshot_window(now_et),
+        "tracked": _tracked_symbols(),
+        "pinned": _PINNED,
+        "background_sampling": _sampler_symbols(),
+        "provider_setting": GEX_PROVIDER,
+        "cboe_blocked": time.time() < _cboe_state["blocked_until"],
+        "persistence": bool(SNAP_DIR),
+        "history": hist,
     }
 
 
