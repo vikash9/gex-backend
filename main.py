@@ -207,9 +207,13 @@ def fetch_yahoo_chain(symbol):
         return cached[1]
 
     t = yf.Ticker(YF_SYMBOL_MAP.get(symbol, symbol))
-    all_exps = list(t.options or [])
+    ver = getattr(yf, "__version__", "unknown")
+    try:
+        all_exps = list(t.options or [])
+    except Exception as e:
+        raise ValueError(f"Yahoo request failed ({type(e).__name__}: {str(e)[:120]}; yfinance {ver})")
     if not all_exps:
-        raise ValueError("no expirations listed")
+        raise ValueError(f"no expirations returned (Yahoo may be rate-limiting this server, or yfinance {ver} is out of date)")
 
     now_et = _now_et()
     today = pd.Timestamp(now_et.date())
@@ -220,11 +224,14 @@ def fetch_yahoo_chain(symbol):
     far = [e for e in live if days[e] > YAHOO_NEAR_DAYS and _is_opex_exp(e, exp_set)]
     chosen = (near + far)[:YAHOO_MAX_EXPS]
 
+    errs = []
+
     def _one(e):
         try:
             oc = t.option_chain(e)
             return e, oc.calls, oc.puts
-        except Exception:
+        except Exception as ex:
+            errs.append(f"{type(ex).__name__}: {str(ex)[:100]}")
             return e, None, None
 
     options, loaded = [], 0
@@ -242,7 +249,7 @@ def fetch_yahoo_chain(symbol):
                         "gamma": 0,
                     })
     if not options:
-        raise ValueError("option chains could not be loaded")
+        raise ValueError(f"option chains could not be loaded ({errs[0] if errs else 'empty'}; yfinance {ver})")
 
     last = prev = None
     try:
@@ -1012,6 +1019,7 @@ def health():
         "pinned": _PINNED,
         "background_sampling": _sampler_symbols(),
         "provider_setting": GEX_PROVIDER,
+        "yfinance_version": getattr(yf, "__version__", None),
         "cboe_blocked": time.time() < _cboe_state["blocked_until"],
         "persistence": bool(SNAP_DIR),
         "history": hist,
